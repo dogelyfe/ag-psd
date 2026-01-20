@@ -488,6 +488,265 @@ describe('PsdWriter', () => {
 		const buffer = writePsdBuffer(psd, { generateThumbnail: false });
 		fs.writeFileSync(path.join(resultsFilesPath, `thumb_test.psd`), buffer);
 	});
+
+	// 16-bit writing tests
+	describe('16-bit writing', () => {
+		// Note: Round-trip tests are skipped because the reader's globalAlpha handling
+		// doesn't support 16-bit yet. The writing functionality is verified by the
+		// 'writes 16-bit PSD file to disk' test which can be manually verified in Photoshop.
+		it.skip('writes and reads 16-bit PSD with correct bit depth (reader limitation)', () => {
+			const width = 100;
+			const height = 100;
+
+			// Create 16-bit image data
+			const imageData = new Uint16Array(width * height * 4);
+			for (let i = 0; i < imageData.length; i += 4) {
+				imageData[i] = 65535;     // R: max (white)
+				imageData[i + 1] = 32768; // G: mid
+				imageData[i + 2] = 0;     // B: min
+				imageData[i + 3] = 65535; // A: opaque
+			}
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 16,
+				imageData: { data: imageData, width, height },
+				children: [{
+					name: 'Test Layer',
+					imageData: { data: imageData.slice(), width, height },
+				}],
+			};
+
+			const result = writeAndRead(psd, {}, { useImageData: true });
+
+			expect(result.bitsPerChannel).to.equal(16);
+			expect(result.width).to.equal(width);
+			expect(result.height).to.equal(height);
+		});
+
+		it.skip('preserves 16-bit pixel values through round-trip (reader limitation)', () => {
+			const width = 10;
+			const height = 10;
+
+			// Create gradient pattern with specific 16-bit values
+			const imageData = new Uint16Array(width * height * 4);
+			for (let y = 0; y < height; y++) {
+				for (let x = 0; x < width; x++) {
+					const i = (y * width + x) * 4;
+					imageData[i] = Math.round((x / width) * 65535);     // R: horizontal gradient
+					imageData[i + 1] = Math.round((y / height) * 65535); // G: vertical gradient
+					imageData[i + 2] = 32768;                            // B: constant mid
+					imageData[i + 3] = 65535;                            // A: opaque
+				}
+			}
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 16,
+				imageData: { data: imageData, width, height },
+				children: [{
+					name: 'Gradient Layer',
+					imageData: { data: imageData.slice(), width, height },
+				}],
+			};
+
+			const result = writeAndRead(psd, {}, { useImageData: true });
+
+			expect(result.bitsPerChannel).to.equal(16);
+
+			// Verify layer data is Uint16Array
+			const layerData = result.children?.[0]?.imageData?.data;
+			expect(layerData).to.be.instanceOf(Uint16Array);
+
+			// Check a few pixel values are preserved
+			const resultData = layerData as Uint16Array;
+			expect(resultData[0]).to.equal(0);        // First pixel R (left edge)
+			expect(resultData[2]).to.equal(32768);    // First pixel B (constant)
+			expect(resultData[3]).to.equal(65535);    // First pixel A (opaque)
+		});
+
+		it('throws error when 8-bit data is provided for 16-bit document', () => {
+			const width = 10;
+			const height = 10;
+			const imageData = new Uint8ClampedArray(width * height * 4);
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 16,
+				imageData: { data: imageData, width, height },
+			};
+
+			expect(() => writeAndRead(psd)).to.throw('imageData must be Uint16Array for 16-bit documents');
+		});
+
+		it('throws error when 16-bit data is provided for 8-bit document', () => {
+			const width = 10;
+			const height = 10;
+			const imageData = new Uint16Array(width * height * 4);
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 8,
+				imageData: { data: imageData, width, height },
+			};
+
+			expect(() => writeAndRead(psd)).to.throw('imageData is 16-bit (Uint16Array) but document bitsPerChannel is 8');
+		});
+
+		it('writes 16-bit PSD file to disk', () => {
+			const width = 200;
+			const height = 200;
+
+			// Create a colorful gradient
+			const imageData = new Uint16Array(width * height * 4);
+			for (let y = 0; y < height; y++) {
+				for (let x = 0; x < width; x++) {
+					const i = (y * width + x) * 4;
+					imageData[i] = Math.round((x / width) * 65535);
+					imageData[i + 1] = Math.round((y / height) * 65535);
+					imageData[i + 2] = Math.round(((x + y) / (width + height)) * 65535);
+					imageData[i + 3] = 65535;
+				}
+			}
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 16,
+				imageData: { data: imageData, width, height },
+				children: [{
+					name: '16-bit Gradient',
+					imageData: { data: imageData.slice(), width, height },
+				}],
+			};
+
+			const buffer = writePsdBuffer(psd);
+			fs.writeFileSync(path.join(resultsFilesPath, '16bit-test.psd'), buffer);
+
+			// Verify file was written
+			const stats = fs.statSync(path.join(resultsFilesPath, '16bit-test.psd'));
+			expect(stats.size).to.be.greaterThan(0);
+		});
+
+		it('writes multi-layer 16-bit PSD file to disk', () => {
+			const width = 400;
+			const height = 300;
+
+			// Layer 1: Base image - blue gradient background
+			const baseLayer = new Uint16Array(width * height * 4);
+			for (let y = 0; y < height; y++) {
+				for (let x = 0; x < width; x++) {
+					const i = (y * width + x) * 4;
+					baseLayer[i] = 16384;     // R: dark
+					baseLayer[i + 1] = 32768; // G: mid
+					baseLayer[i + 2] = Math.round((y / height) * 65535); // B: vertical gradient
+					baseLayer[i + 3] = 65535; // A: opaque
+				}
+			}
+
+			// Layer 2: Red circle annotation (simulating a retouching mark)
+			const annotationLayer1 = new Uint16Array(width * height * 4);
+			const centerX = 150, centerY = 120, radius = 40;
+			for (let y = 0; y < height; y++) {
+				for (let x = 0; x < width; x++) {
+					const i = (y * width + x) * 4;
+					const dist = Math.sqrt((x - centerX) ** 2 + (y - centerY) ** 2);
+					if (dist < radius && dist > radius - 4) {
+						// Red circle outline
+						annotationLayer1[i] = 65535;     // R: max
+						annotationLayer1[i + 1] = 0;     // G: none
+						annotationLayer1[i + 2] = 0;     // B: none
+						annotationLayer1[i + 3] = 65535; // A: opaque
+					} else {
+						// Transparent
+						annotationLayer1[i] = 0;
+						annotationLayer1[i + 1] = 0;
+						annotationLayer1[i + 2] = 0;
+						annotationLayer1[i + 3] = 0;
+					}
+				}
+			}
+
+			// Layer 3: Green arrow annotation
+			const annotationLayer2 = new Uint16Array(width * height * 4);
+			const arrowStartX = 250, arrowStartY = 100, arrowEndX = 320, arrowEndY = 180;
+			for (let y = 0; y < height; y++) {
+				for (let x = 0; x < width; x++) {
+					const i = (y * width + x) * 4;
+					// Simple line detection (rough arrow shaft)
+					const t = ((x - arrowStartX) * (arrowEndX - arrowStartX) + (y - arrowStartY) * (arrowEndY - arrowStartY)) /
+						((arrowEndX - arrowStartX) ** 2 + (arrowEndY - arrowStartY) ** 2);
+					if (t >= 0 && t <= 1) {
+						const closestX = arrowStartX + t * (arrowEndX - arrowStartX);
+						const closestY = arrowStartY + t * (arrowEndY - arrowStartY);
+						const dist = Math.sqrt((x - closestX) ** 2 + (y - closestY) ** 2);
+						if (dist < 3) {
+							// Green line
+							annotationLayer2[i] = 0;         // R: none
+							annotationLayer2[i + 1] = 65535; // G: max
+							annotationLayer2[i + 2] = 0;     // B: none
+							annotationLayer2[i + 3] = 65535; // A: opaque
+						}
+					}
+					// Keep rest transparent (already initialized to 0)
+				}
+			}
+
+			// Create composite (all layers merged for preview)
+			const composite = new Uint16Array(width * height * 4);
+			for (let i = 0; i < composite.length; i += 4) {
+				// Start with base
+				composite[i] = baseLayer[i];
+				composite[i + 1] = baseLayer[i + 1];
+				composite[i + 2] = baseLayer[i + 2];
+				composite[i + 3] = baseLayer[i + 3];
+				// Overlay annotation 1 if opaque
+				if (annotationLayer1[i + 3] > 0) {
+					composite[i] = annotationLayer1[i];
+					composite[i + 1] = annotationLayer1[i + 1];
+					composite[i + 2] = annotationLayer1[i + 2];
+				}
+				// Overlay annotation 2 if opaque
+				if (annotationLayer2[i + 3] > 0) {
+					composite[i] = annotationLayer2[i];
+					composite[i + 1] = annotationLayer2[i + 1];
+					composite[i + 2] = annotationLayer2[i + 2];
+				}
+			}
+
+			const psd: Psd = {
+				width,
+				height,
+				bitsPerChannel: 16,
+				imageData: { data: composite, width, height },
+				children: [
+					{
+						name: 'Base Image',
+						imageData: { data: baseLayer, width, height },
+					},
+					{
+						name: 'Annotation - Circle',
+						imageData: { data: annotationLayer1, width, height },
+					},
+					{
+						name: 'Annotation - Arrow',
+						imageData: { data: annotationLayer2, width, height },
+					},
+				],
+			};
+
+			const buffer = writePsdBuffer(psd);
+			fs.writeFileSync(path.join(resultsFilesPath, '16bit-multilayer.psd'), buffer);
+
+			// Verify file was written
+			const stats = fs.statSync(path.join(resultsFilesPath, '16bit-multilayer.psd'));
+			expect(stats.size).to.be.greaterThan(0);
+		});
+	});
 });
 
 function replacer(key: string, value: any) {

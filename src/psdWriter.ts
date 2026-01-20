@@ -1,5 +1,5 @@
 import { Psd, Layer, LayerAdditionalInfo, ColorMode, SectionDividerType, WriteOptions, Color, GlobalLayerMaskInfo, PixelData, LayerMaskData } from './psd';
-import { hasAlpha, createCanvas, writeDataRLE, LayerChannelData, ChannelData, offsetForChannel, createImageData, fromBlendMode, ChannelID, Compression, clamp, LayerMaskFlags, MaskParams, ColorSpace, Bounds, largeAdditionalInfoKeys, RAW_IMAGE_DATA, writeDataZipWithoutPrediction, imageDataToCanvas } from './helpers';
+import { hasAlpha, createCanvas, writeDataRLE, writeDataRaw16, LayerChannelData, ChannelData, offsetForChannel, createImageData, fromBlendMode, ChannelID, Compression, clamp, LayerMaskFlags, MaskParams, ColorSpace, Bounds, largeAdditionalInfoKeys, RAW_IMAGE_DATA, writeDataZipWithoutPrediction, imageDataToCanvas } from './helpers';
 import { ExtendedWriteOptions, infoHandlers } from './additionalInfo';
 import { InternalImageResources, resourceHandlers } from './imageResources';
 
@@ -197,18 +197,37 @@ export function writeSection(writer: PsdWriter, round: number, func: () => void,
 	writer.view.setUint32(offset, length, false);
 }
 
-function verifyBitCount(target: Psd | Layer) {
-	target.children?.forEach(verifyBitCount);
+function verifyBitCount(target: Psd | Layer, bitsPerChannel: number) {
+	target.children?.forEach(child => verifyBitCount(child, bitsPerChannel));
 
 	const data = target.imageData;
-	if (data && (data.data instanceof Uint32Array || data.data instanceof Uint16Array)) {
-		throw new Error('imageData has incorrect bitDepth');
+	if (data) {
+		// 32-bit (Float32Array) is never supported for writing
+		if (data.data instanceof Float32Array) {
+			throw new Error('32-bit (Float32Array) imageData is not supported for writing');
+		}
+		// For 8-bit documents, data must be Uint8Array or Uint8ClampedArray
+		if (bitsPerChannel === 8 && data.data instanceof Uint16Array) {
+			throw new Error('imageData is 16-bit (Uint16Array) but document bitsPerChannel is 8');
+		}
+		// For 16-bit documents, data must be Uint16Array
+		if (bitsPerChannel === 16 && !(data.data instanceof Uint16Array)) {
+			throw new Error('imageData must be Uint16Array for 16-bit documents');
+		}
 	}
 
 	if ('mask' in target && target.mask) {
-		const data = target.mask.imageData;
-		if (data && (data.data instanceof Uint32Array || data.data instanceof Uint16Array)) {
-			throw new Error('mask imageData has incorrect bitDepth');
+		const maskData = target.mask.imageData;
+		if (maskData) {
+			if (maskData.data instanceof Float32Array) {
+				throw new Error('32-bit (Float32Array) mask imageData is not supported for writing');
+			}
+			if (bitsPerChannel === 8 && maskData.data instanceof Uint16Array) {
+				throw new Error('mask imageData is 16-bit (Uint16Array) but document bitsPerChannel is 8');
+			}
+			if (bitsPerChannel === 16 && !(maskData.data instanceof Uint16Array)) {
+				throw new Error('mask imageData must be Uint16Array for 16-bit documents');
+			}
 		}
 	}
 }
@@ -222,10 +241,10 @@ export function writePsd(writer: PsdWriter, psd: Psd, options: WriteOptions = {}
 
 	const bitsPerChannel = psd.bitsPerChannel ?? 8;
 
-	if (bitsPerChannel !== 8)
-		throw new Error('bitsPerChannel other than 8 are not supported for writing');
+	if (bitsPerChannel !== 8 && bitsPerChannel !== 16)
+		throw new Error('Only 8 and 16 bits per channel are supported for writing');
 
-	verifyBitCount(psd);
+	verifyBitCount(psd, bitsPerChannel);
 
 	const imageResources: InternalImageResources = { ...psd.imageResources };
 	const opt: ExtendedWriteOptions = { ...options, layerIds: new Set(), layerToId: new Map() };
@@ -292,7 +311,7 @@ export function writePsd(writer: PsdWriter, psd: Psd, options: WriteOptions = {}
 
 	// layer and mask info
 	writeSection(writer, 2, () => {
-		writeLayerInfo(writer, layers, psd, globalAlpha, opt);
+		writeLayerInfo(writer, layers, psd, globalAlpha, opt, bitsPerChannel);
 		writeGlobalLayerMaskInfo(writer, psd.globalLayerMaskInfo);
 		writeAdditionalLayerInfo(writer, psd, psd, opt);
 	}, undefined, !!opt.psb);
@@ -301,41 +320,82 @@ export function writePsd(writer: PsdWriter, psd: Psd, options: WriteOptions = {}
 	const channels = globalAlpha ? [0, 1, 2, 3] : [0, 1, 2];
 	const width = imageData ? imageData.width : psd.width;
 	const height = imageData ? imageData.height : psd.height;
-	const data: PixelData = { data: new Uint8Array(width * height * 4), width, height };
 
-	writeUint16(writer, Compression.RleCompressed); // Photoshop doesn't support zip compression of composite image data
+	if (bitsPerChannel === 16) {
+		// 16-bit composite image data - use raw (uncompressed) format
+		const data: PixelData = { data: new Uint16Array(width * height * 4), width, height };
+		writeUint16(writer, Compression.RawData);
 
-	if (RAW_IMAGE_DATA && (psd as any).imageDataRaw) {
-		console.log('writing raw image data');
-		writeBytes(writer, (psd as any).imageDataRaw);
-	} else {
-		if (imageData) data.data.set(new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength));
+		if (RAW_IMAGE_DATA && (psd as any).imageDataRaw) {
+			console.log('writing raw image data');
+			writeBytes(writer, (psd as any).imageDataRaw);
+		} else {
+			if (imageData) {
+				const srcData = imageData.data as Uint16Array;
+				const dstData = data.data as Uint16Array;
+				dstData.set(srcData);
+			}
 
-		// add weird white matte
-		if (globalAlpha) {
-			const size = data.width * data.height * 4;
-			const p = data.data;
-			for (let i = 0; i < size; i += 4) {
-				const pa = p[i + 3];
-				if (pa != 0 && pa != 255) {
-					const a = pa / 255;
-					const ra = 255 * (1 - a);
-					p[i + 0] = p[i + 0] * a + ra;
-					p[i + 1] = p[i + 1] * a + ra;
-					p[i + 2] = p[i + 2] * a + ra;
+			// add weird white matte for alpha (scaled to 16-bit)
+			if (globalAlpha) {
+				const size = data.width * data.height * 4;
+				const p = data.data as Uint16Array;
+				const maxVal = 65535;
+				for (let i = 0; i < size; i += 4) {
+					const pa = p[i + 3];
+					if (pa != 0 && pa != maxVal) {
+						const a = pa / maxVal;
+						const ra = maxVal * (1 - a);
+						p[i + 0] = Math.round(p[i + 0] * a + ra);
+						p[i + 1] = Math.round(p[i + 1] * a + ra);
+						p[i + 2] = Math.round(p[i + 2] * a + ra);
+					}
 				}
 			}
-		}
 
-		writeBytes(writer, writeDataRLE(writer.tempBuffer, data, channels, !!options.psb));
+			// Write each channel as raw 16-bit big-endian data
+			for (const channelOffset of channels) {
+				const channelData = writeDataRaw16(data, channelOffset, width, height);
+				if (channelData) writeBytes(writer, channelData);
+			}
+		}
+	} else {
+		// 8-bit composite image data - use RLE compression
+		const data: PixelData = { data: new Uint8Array(width * height * 4), width, height };
+		writeUint16(writer, Compression.RleCompressed); // Photoshop doesn't support zip compression of composite image data
+
+		if (RAW_IMAGE_DATA && (psd as any).imageDataRaw) {
+			console.log('writing raw image data');
+			writeBytes(writer, (psd as any).imageDataRaw);
+		} else {
+			if (imageData) data.data.set(new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength));
+
+			// add weird white matte
+			if (globalAlpha) {
+				const size = data.width * data.height * 4;
+				const p = data.data;
+				for (let i = 0; i < size; i += 4) {
+					const pa = p[i + 3];
+					if (pa != 0 && pa != 255) {
+						const a = pa / 255;
+						const ra = 255 * (1 - a);
+						p[i + 0] = p[i + 0] * a + ra;
+						p[i + 1] = p[i + 1] * a + ra;
+						p[i + 2] = p[i + 2] * a + ra;
+					}
+				}
+			}
+
+			writeBytes(writer, writeDataRLE(writer.tempBuffer, data, channels, !!options.psb));
+		}
 	}
 }
 
-function writeLayerInfo(writer: PsdWriter, layers: Layer[], psd: Psd, globalAlpha: boolean, options: ExtendedWriteOptions) {
+function writeLayerInfo(writer: PsdWriter, layers: Layer[], psd: Psd, globalAlpha: boolean, options: ExtendedWriteOptions, bitsPerChannel: number) {
 	writeSection(writer, 4, () => {
 		writeInt16(writer, globalAlpha ? -layers.length : layers.length);
 
-		const layersData = layers.map((l, i) => getChannels(writer.tempBuffer!, l, i === 0, options));
+		const layersData = layers.map((l, i) => getChannels(writer.tempBuffer!, l, i === 0, options, bitsPerChannel));
 
 		// layer records
 		for (const layerData of layersData) {
@@ -599,7 +659,7 @@ function createThumbnail(psd: Psd) {
 	return canvas;
 }
 
-function getMaskChannels(tempBuffer: Uint8Array, layerData: LayerChannelData, layer: Layer, mask: LayerMaskData, options: WriteOptions, realMask: boolean) {
+function getMaskChannels(tempBuffer: Uint8Array, layerData: LayerChannelData, layer: Layer, mask: LayerMaskData, options: WriteOptions, realMask: boolean, bitsPerChannel: number) {
 	let top = (mask.top as any) | 0;
 	let left = (mask.left as any) | 0;
 	let right = (mask.right as any) | 0;
@@ -627,6 +687,10 @@ function getMaskChannels(tempBuffer: Uint8Array, layerData: LayerChannelData, la
 	} else if (!imageData) {
 		buffer = new Uint8Array(0);
 		compression = Compression.RleCompressed;
+	} else if (bitsPerChannel === 16) {
+		// 16-bit: use raw (uncompressed) writing
+		buffer = writeDataRaw16(imageData, 0, width, height)!;
+		compression = Compression.RawData;
 	} else if (options.compress) {
 		buffer = writeDataZipWithoutPrediction(imageData, [0]);
 		compression = Compression.ZipWithoutPrediction;
@@ -640,10 +704,10 @@ function getMaskChannels(tempBuffer: Uint8Array, layerData: LayerChannelData, la
 	layerData[realMask ? 'realMask' : 'mask'] = { top, left, right, bottom };
 }
 
-function getChannels(tempBuffer: Uint8Array, layer: Layer, background: boolean, options: WriteOptions): LayerChannelData {
-	const layerData = getLayerChannels(tempBuffer, layer, background, options);
-	if (layer.mask) getMaskChannels(tempBuffer, layerData, layer, layer.mask, options, false);
-	if (layer.realMask) getMaskChannels(tempBuffer, layerData, layer, layer.realMask, options, true);
+function getChannels(tempBuffer: Uint8Array, layer: Layer, background: boolean, options: WriteOptions, bitsPerChannel: number): LayerChannelData {
+	const layerData = getLayerChannels(tempBuffer, layer, background, options, bitsPerChannel);
+	if (layer.mask) getMaskChannels(tempBuffer, layerData, layer, layer.mask, options, false, bitsPerChannel);
+	if (layer.realMask) getMaskChannels(tempBuffer, layerData, layer, layer.realMask, options, true, bitsPerChannel);
 	return layerData;
 }
 
@@ -677,7 +741,7 @@ function cropImageData(data: PixelData, left: number, top: number, width: number
 	return croppedData;
 }
 
-function getLayerChannels(tempBuffer: Uint8Array, layer: Layer, background: boolean, options: WriteOptions): LayerChannelData {
+function getLayerChannels(tempBuffer: Uint8Array, layer: Layer, background: boolean, options: WriteOptions, bitsPerChannel: number): LayerChannelData {
 	let top = (layer.top as any) | 0;
 	let left = (layer.left as any) | 0;
 	let right = (layer.right as any) | 0;
@@ -701,7 +765,8 @@ function getLayerChannels(tempBuffer: Uint8Array, layer: Layer, background: bool
 
 	let data = layer.imageData || layer.canvas!.getContext('2d')!.getImageData(0, 0, width, height);
 
-	if (options.trimImageData) {
+	// Skip trimming for 16-bit data for now (cropImageData doesn't support it yet)
+	if (options.trimImageData && bitsPerChannel === 8) {
 		const trimmed = trimData(data);
 
 		if (trimmed.left !== 0 || trimmed.top !== 0 || trimmed.right !== data.width || trimmed.bottom !== data.height) {
@@ -737,6 +802,11 @@ function getLayerChannels(tempBuffer: Uint8Array, layer: Layer, background: bool
 			// console.log('written raw layer image data');
 			buffer = (layer as any).imageDataRaw[channelId];
 			compression = (layer as any).imageDataRawCompression[channelId];
+		} else if (bitsPerChannel === 16) {
+			// 16-bit: use raw (uncompressed) writing for now
+			// RLE compression for 16-bit requires word-based PackBits which is more complex
+			buffer = writeDataRaw16(data, offset, width, height)!;
+			compression = Compression.RawData;
 		} else if (options.compress) {
 			buffer = writeDataZipWithoutPrediction(data, [offset]);
 			compression = Compression.ZipWithoutPrediction;

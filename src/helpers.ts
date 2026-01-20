@@ -240,6 +240,29 @@ export function writeDataRaw(data: PixelData, offset: number, width: number, hei
 	return array;
 }
 
+/**
+ * Write raw (uncompressed) 16-bit channel data.
+ * PSD files use big-endian byte order, so we write high byte first.
+ */
+export function writeDataRaw16(data: PixelData, offset: number, width: number, height: number) {
+	if (!width || !height)
+		return undefined;
+
+	// 2 bytes per pixel for 16-bit data
+	const array = new Uint8Array(width * height * 2);
+	const srcData = data.data as Uint16Array;
+
+	let o = 0;
+	for (let i = 0; i < width * height; i++) {
+		const value = srcData[i * 4 + offset];
+		// Big-endian: high byte first
+		array[o++] = (value >> 8) & 0xff;
+		array[o++] = value & 0xff;
+	}
+
+	return array;
+}
+
 export function writeDataRLE(buffer: Uint8Array, { data, width, height }: PixelData, offsets: number[], large: boolean) {
 	if (!width || !height) return undefined;
 
